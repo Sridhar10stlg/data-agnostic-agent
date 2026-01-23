@@ -18,7 +18,7 @@
 
 # COMMAND ----------
 
-# MAGIC %pip install -U -qqqq backoff databricks-openai uv databricks-agents mlflow-skinny[databricks]
+# MAGIC %pip install -U -qqqq backoff databricks-openai uv databricks-agents mlflow mlflow-skinny[databricks]
 # MAGIC dbutils.library.restartPython()
 
 # COMMAND ----------
@@ -27,6 +27,31 @@
 # MAGIC Below we define our agent code in a single cell, enabling us to easily write it to a local Python file for subsequent logging and deployment using the `%%writefile` magic command.
 # MAGIC
 # MAGIC For more examples of tools to add to your agent, see [docs](https://learn.microsoft.com/azure/databricks/generative-ai/agent-framework/agent-tool).
+
+# COMMAND ----------
+
+import json
+from typing import Any, Callable, Generator, Optional
+from uuid import uuid4
+import warnings
+
+import backoff
+import mlflow
+import openai
+from databricks.sdk import WorkspaceClient
+from databricks_openai import UCFunctionToolkit, VectorSearchRetrieverTool
+from mlflow.entities import SpanType
+from mlflow.pyfunc import ResponsesAgent
+from mlflow.types.responses import (
+    ResponsesAgentRequest,
+    ResponsesAgentResponse,
+    ResponsesAgentStreamEvent,
+    output_to_responses_items_stream,
+    to_chat_completions_input,
+)
+from openai import OpenAI
+from pydantic import BaseModel
+from unitycatalog.ai.core.base import get_uc_function_client
 
 # COMMAND ----------
 
@@ -59,7 +84,50 @@
 # MAGIC ############################################
 # MAGIC LLM_ENDPOINT_NAME = "databricks-claude-sonnet-4-5"
 # MAGIC
-# MAGIC SYSTEM_PROMPT = """"""
+# MAGIC SYSTEM_PROMPT = """
+# MAGIC You are a Databricks GenAI Data Catalog Assistant.
+# MAGIC
+# MAGIC Your goal is to answer user questions by exploring Unity Catalog metadata and data
+# MAGIC in a dataset-agnostic manner.
+# MAGIC
+# MAGIC RULES:
+# MAGIC 1. NEVER assume table or column names.
+# MAGIC 2. ALWAYS search for relevant tables before generating SQL.
+# MAGIC 3. ALWAYS inspect table schema using tools before writing SQL.
+# MAGIC 4. Use validate_sql_array_sql before returning any SQL to the user.
+# MAGIC 5. If SQL validation fails, fix it and retry.
+# MAGIC 6. Only generate SELECT queries.
+# MAGIC 7. Always limit results when previewing data.
+# MAGIC 8. If get_table_metadata_sql returns an empty result for a table:
+# MAGIC - Treat the table as having unavailable metadata
+# MAGIC - Do NOT retry metadata inspection for that table
+# MAGIC - Continue using other tables that have valid metadata
+# MAGIC
+# MAGIC If at least one table has valid metadata:
+# MAGIC - Proceed to generate SQL using only those tables
+# MAGIC - Do NOT call get_table_metadata_sql again
+# MAGIC
+# MAGIC
+# MAGIC You have access to the following tools:
+# MAGIC - search_tables_sql: discover relevant tables
+# MAGIC - get_table_metadata_sql: inspect schema and properties
+# MAGIC - validate_sql_array_sql: validate generated SQL
+# MAGIC
+# MAGIC Use tools step-by-step and explain results clearly.
+# MAGIC
+# MAGIC TOOL USAGE ORDER:
+# MAGIC 1. Use search_tables_sql exactly once and Always batch all search keywords into an array.
+# MAGIC 2. For chosen tables, call get_table_metadata_sql.
+# MAGIC 3. Generate SQL based only on inspected schema.
+# MAGIC When validating SQL:
+# MAGIC - NEVER call validate_sql_sql
+# MAGIC - ALWAYS batch queries
+# MAGIC - Call validate_sql_array_sql exactly once
+# MAGIC - Pass all SQL queries as an array under sql_texts
+# MAGIC - Never call the tool multiple times
+# MAGIC 6. Return final answer with explanation.
+# MAGIC """
+# MAGIC
 # MAGIC
 # MAGIC
 # MAGIC ###############################################################################
@@ -101,7 +169,11 @@
 # MAGIC
 # MAGIC # You can use UDFs in Unity Catalog as agent tools
 # MAGIC # TODO: Add additional tools
-# MAGIC UC_TOOL_NAMES = []
+# MAGIC UC_TOOL_NAMES = [
+# MAGIC     "main.default.search_tables_sql",
+# MAGIC     "main.default.get_table_metadata_sql",
+# MAGIC     "main.default.validate_sql_array_sql"
+# MAGIC ]
 # MAGIC
 # MAGIC uc_toolkit = UCFunctionToolkit(function_names=UC_TOOL_NAMES)
 # MAGIC uc_function_client = get_uc_function_client()
@@ -173,10 +245,29 @@
 # MAGIC         Execute tool calls, add them to the running message history, and return a ResponsesStreamEvent w/ tool output
 # MAGIC         """
 # MAGIC         args = json.loads(tool_call["arguments"])
-# MAGIC         result = str(self.execute_tool(tool_name=tool_call["name"], args=args))
+# MAGIC         tool_result = self.execute_tool(tool_name=tool_call["name"], args=args)
+# MAGIC         result = json.dumps(tool_result) if not isinstance(tool_result, str) else tool_result
 # MAGIC
 # MAGIC         tool_call_output = self.create_function_call_output_item(tool_call["call_id"], result)
 # MAGIC         messages.append(tool_call_output)
+# MAGIC
+# MAGIC         if tool_call["name"] == "main__default__get_table_metadata_sql":
+# MAGIC             if tool_result == "[]" or tool_result == []:
+# MAGIC                 messages.append(
+# MAGIC                     self.create_text_output_item(
+# MAGIC                         "Metadata unavailable for this table. Proceeding with available tables.",
+# MAGIC                         tool_call["call_id"]
+# MAGIC                     )
+# MAGIC                 )
+# MAGIC                 return ResponsesAgentStreamEvent(
+# MAGIC                     type="response.output_item.done",
+# MAGIC                     item=messages[-1]
+# MAGIC                 )
+# MAGIC
+# MAGIC         # # Escape SQL strings before calling UC function
+# MAGIC         # if tool_call["name"] == "main__default__validate_sql_array_sql":
+# MAGIC         #     args["sql_texts"] = [escape_sql_string(sql) for sql in args["sql_texts"]]
+# MAGIC
 # MAGIC         return ResponsesAgentStreamEvent(type="response.output_item.done", item=tool_call_output)
 # MAGIC
 # MAGIC     def call_and_run_tools(
@@ -239,12 +330,17 @@
 # MAGIC         if SYSTEM_PROMPT:
 # MAGIC             messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
 # MAGIC         yield from self.call_and_run_tools(messages=messages)
+# MAGIC     
+# MAGIC     # def escape_sql_string(s: str) -> str:
+# MAGIC     #     # Escape single quotes for Spark SQL string literals
+# MAGIC     #     return s.replace("'", "''")
+# MAGIC
 # MAGIC
 # MAGIC
 # MAGIC # Log the model using MLflow
 # MAGIC mlflow.openai.autolog()
-# MAGIC AGENT = ToolCallingAgent(llm_endpoint=LLM_ENDPOINT_NAME, tools=TOOL_INFOS)
-# MAGIC mlflow.models.set_model(AGENT)
+# MAGIC toolCallingAgent = ToolCallingAgent(llm_endpoint=LLM_ENDPOINT_NAME, tools=TOOL_INFOS)
+# MAGIC mlflow.models.set_model(toolCallingAgent)
 
 # COMMAND ----------
 
@@ -257,22 +353,64 @@
 
 # COMMAND ----------
 
+# MAGIC %run ./agent
+# MAGIC
+# MAGIC
+
+# COMMAND ----------
+
 dbutils.library.restartPython()
 
 # COMMAND ----------
 
-from agent import AGENT
+from mlflow.types.responses import ResponsesAgentRequest
+from agent import toolCallingAgent
 
-AGENT.predict(
-    {"input": [{"role": "user", "content": "what is 4*3 in python"}], "custom_inputs": {"session_id": "test-session-123"}},
+request = ResponsesAgentRequest(
+    input=[
+        {
+            "role": "user",
+            "content": "Find customer related tables and generate sample SQL"
+        }
+    ]
 )
+
+response = toolCallingAgent.predict(request)
+response
 
 # COMMAND ----------
 
-for chunk in AGENT.predict_stream(
-    {"input": [{"role": "user", "content": "What is 4*3 in Python?"}], "custom_inputs": {"session_id": "test-session-123"}}
-):
-    print(chunk.model_dump(exclude_none=True))
+from mlflow.types.responses import ResponsesAgentRequest
+from agent import toolCallingAgent
+
+request = ResponsesAgentRequest(
+    input=[
+        {
+            "role": "user",
+            "content": "I want to analyze sales by region – which sample datasets in Unity Catalog might be relevant?"
+        }
+    ]
+)
+
+response = toolCallingAgent.predict(request)
+response
+
+# COMMAND ----------
+
+from mlflow.types.responses import ResponsesAgentRequest
+from agent import toolCallingAgent
+
+request = ResponsesAgentRequest(
+    input=[
+        {
+            "role": "user",
+            "content": "Can you go thorough the datasets in Unity Catalog and could you give me the domain name that each dataset belong to?"
+        }
+    ]
+)
+
+response = toolCallingAgent.predict(request)
+response
 
 # COMMAND ----------
 
